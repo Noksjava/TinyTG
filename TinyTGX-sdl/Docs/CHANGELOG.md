@@ -91,3 +91,4 @@
 - Replaced mouse hit testing with window-to-render-output scaling for touchpad and high-DPI window input.
 - Added a visible conversation loading and count status so an empty sidebar is distinguishable from loading.
 - Set the CMake project version to 0.9.2.
+- Bundled the Linux x86-64 TDLib 1.8.67 shared runtime at `Builds/tdlib/linux-x86_64/libtdjson.so`, from TDLib commit `42e6a5259551178d1dab54a22ad96d14bd906e20` (SHA-256 `e2ceb6c53a1c1b0ff2095df7c2fc5e9a7f733dba5733009b4cf12be01e1e4d32`); the Squire build helper now deploys this copy.

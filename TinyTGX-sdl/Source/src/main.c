@@ -1280,7 +1280,7 @@ static void handle_update(App *app, const JsonValue *root)
         if (archive) app->archive_loading = false;
         else app->chat_list_loading = false;
         const JsonValue *ids = json_get(root, "chat_ids");
-        int64_t rank = 1;
+        int64_t rank = 0;
         for (size_t i = 0U; i < json_count(ids); ++i) {
             const int64_t id = json_integer(json_at(ids, i), 0);
             Chat *chat = find_chat(app, id);
@@ -1291,9 +1291,10 @@ static void handle_update(App *app, const JsonValue *root)
             }
             if (chat != NULL) {
                 const int64_t current = archive ? chat->archive_order : chat->main_order;
-                if (current < rank) rank = current;
+                if (current != 0 && (rank == 0 || current < rank)) rank = current;
             }
         }
+        rank = rank == 0 ? 1 : rank - 1;
         for (size_t i = 0U; i < json_count(ids); ++i) {
             const int64_t id = json_integer(json_at(ids, i), 0);
             Chat *chat = find_chat(app, id);
