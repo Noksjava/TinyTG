@@ -348,7 +348,7 @@ const char *json_string(const JsonValue *value)
 
 int64_t json_integer(const JsonValue *value, int64_t fallback)
 {
-    if (value == NULL || value->type != JSON_NUMBER || value->text == NULL) return fallback;
+    if (value == NULL || (value->type != JSON_NUMBER && value->type != JSON_STRING) || value->text == NULL) return fallback;
     errno = 0;
     char *end = NULL;
     const long long parsed = strtoll(value->text, &end, 10);

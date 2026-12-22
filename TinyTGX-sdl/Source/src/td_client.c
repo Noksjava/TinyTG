@@ -22,6 +22,7 @@ typedef void (*TdDestroyFn)(void *);
 
 typedef struct QueueNode {
     char *text;
+    JsonValue *value;
     struct QueueNode *next;
 } QueueNode;
 
@@ -37,6 +38,7 @@ struct TdClient {
     size_t command_count;
     size_t event_count;
     bool stopping;
+    Uint32 wake_event;
 };
 
 typedef struct TdApi {
@@ -53,6 +55,7 @@ static void free_queue(QueueNode *node)
     while (node != NULL) {
         QueueNode *next = node->next;
         free(node->text);
+        if (node->value != NULL) json_destroy(node->value);
         free(node);
         node = next;
     }
@@ -65,6 +68,7 @@ static bool queue_push(QueueNode **head, QueueNode **tail, size_t *count, size_t
     QueueNode *node = malloc(sizeof(*node));
     if (node == NULL) return false;
     node->text = strdup(text);
+    node->value = NULL;
     if (node->text == NULL) {
         free(node);
         return false;
@@ -77,16 +81,49 @@ static bool queue_push(QueueNode **head, QueueNode **tail, size_t *count, size_t
     return true;
 }
 
-static char *queue_pop(QueueNode **head, QueueNode **tail, size_t *count)
+static void append_node(QueueNode **head, QueueNode **tail, size_t *count, QueueNode *node)
 {
-    QueueNode *node = *head;
-    if (node == NULL) return NULL;
-    *head = node->next;
-    if (*head == NULL) *tail = NULL;
-    --*count;
-    char *text = node->text;
-    free(node);
-    return text;
+    node->next = NULL;
+    if (*tail != NULL) (*tail)->next = node;
+    else *head = node;
+    *tail = node;
+    ++*count;
+}
+
+static bool push_update(TdClient *client, const char *text)
+{
+    JsonValue *value = json_parse(text);
+    if (value == NULL) return false;
+    QueueNode *node = malloc(sizeof(*node));
+    if (node == NULL) {
+        json_destroy(value);
+        return false;
+    }
+    node->text = NULL;
+    node->value = value;
+    for (;;) {
+        SDL_LockMutex(client->mutex);
+        if (client->event_count < EVENT_QUEUE_LIMIT || client->stopping) break;
+        SDL_UnlockMutex(client->mutex);
+        SDL_Delay(2);
+    }
+    if (client->stopping) {
+        SDL_UnlockMutex(client->mutex);
+        json_destroy(value);
+        free(node);
+        return false;
+    }
+    const bool was_empty = client->event_count == 0U;
+    append_node(&client->events_head, &client->events_tail, &client->event_count, node);
+    const Uint32 wake = client->wake_event;
+    SDL_UnlockMutex(client->mutex);
+    if (was_empty && wake != 0U) {
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = wake;
+        (void)SDL_PushEvent(&event);
+    }
+    return true;
 }
 
 static char *json_quote(const char *text)
@@ -240,10 +277,7 @@ static void push_error(TdClient *client, const char *message)
     if (quoted == NULL) return;
     snprintf(response, sizeof(response), "{\"@type\":\"tinyError\",\"message\":%s}", quoted);
     free(quoted);
-    SDL_LockMutex(client->mutex);
-    (void)queue_push(&client->events_head, &client->events_tail, &client->event_count,
-                     EVENT_QUEUE_LIMIT, response);
-    SDL_UnlockMutex(client->mutex);
+    (void)push_update(client, response);
 }
 
 static void configure_tdlib(TdApi *api, void *td, const char *response,
@@ -281,15 +315,6 @@ static void configure_tdlib(TdApi *api, void *td, const char *response,
         free(db_json);
         free(files_json);
         free(key_json);
-    } else if (type != NULL && strcmp(type, "authorizationStateWaitEncryptionKey") == 0) {
-        char *key_json = json_quote(encryption_key);
-        if (key_json != NULL) {
-            char request[256];
-            snprintf(request, sizeof(request),
-                     "{\"@type\":\"checkDatabaseEncryptionKey\",\"encryption_key\":%s}", key_json);
-            api->send(td, request);
-            free(key_json);
-        }
     }
     json_destroy(root);
 }
@@ -345,27 +370,30 @@ static int worker_main(void *userdata)
     (void)api.execute(NULL, "{\"@type\":\"setLogStream\",\"log_stream\":{\"@type\":\"logStreamEmpty\"}}");
     api.send(td, "{\"@type\":\"getAuthorizationState\"}");
 
-    bool running = true;
-    while (running) {
+    for (;;) {
         SDL_LockMutex(client->mutex);
-        char *command = queue_pop(&client->commands_head, &client->commands_tail, &client->command_count);
+        QueueNode *commands = client->commands_head;
+        client->commands_head = client->commands_tail = NULL;
+        client->command_count = 0U;
         const bool stopping = client->stopping;
         SDL_UnlockMutex(client->mutex);
         if (stopping) {
-            free(command);
+            free_queue(commands);
             break;
         }
-        if (command != NULL) {
-            api.send(td, command);
-            free(command);
+        const bool sent = commands != NULL;
+        while (commands != NULL) {
+            QueueNode *next = commands->next;
+            api.send(td, commands->text);
+            free(commands->text);
+            free(commands);
+            commands = next;
         }
-        const char *response = api.receive(td, 0.05);
-        if (response != NULL) {
+        const char *response = api.receive(td, sent ? 0.0 : 0.02);
+        while (response != NULL) {
             configure_tdlib(&api, td, response, api_id, api_hash, db_dir, files_dir, encryption_key);
-            SDL_LockMutex(client->mutex);
-            (void)queue_push(&client->events_head, &client->events_tail, &client->event_count,
-                             EVENT_QUEUE_LIMIT, response);
-            SDL_UnlockMutex(client->mutex);
+            (void)push_update(client, response);
+            response = api.receive(td, 0.0);
         }
     }
     api.destroy(td);
@@ -402,13 +430,38 @@ bool td_client_send(TdClient *client, const char *request)
     return queued;
 }
 
-char *td_client_pop_event(TdClient *client)
+JsonValue *td_client_pop_update(TdClient *client)
 {
     if (client == NULL) return NULL;
     SDL_LockMutex(client->mutex);
-    char *event = queue_pop(&client->events_head, &client->events_tail, &client->event_count);
+    QueueNode *node = client->events_head;
+    if (node != NULL) {
+        client->events_head = node->next;
+        if (client->events_head == NULL) client->events_tail = NULL;
+        --client->event_count;
+    }
     SDL_UnlockMutex(client->mutex);
-    return event;
+    if (node == NULL) return NULL;
+    JsonValue *value = node->value;
+    free(node);
+    return value;
+}
+
+void td_client_set_wake(TdClient *client, Uint32 event_type)
+{
+    if (client == NULL) return;
+    SDL_LockMutex(client->mutex);
+    client->wake_event = event_type;
+    SDL_UnlockMutex(client->mutex);
+}
+
+size_t td_client_pending(TdClient *client)
+{
+    if (client == NULL) return 0U;
+    SDL_LockMutex(client->mutex);
+    const size_t count = client->event_count;
+    SDL_UnlockMutex(client->mutex);
+    return count;
 }
 
 void td_client_stop(TdClient *client)
